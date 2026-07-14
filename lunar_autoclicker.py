@@ -18,9 +18,11 @@ app_state = {
     "jitter": 10.0,
     "paused": False,
     "bind_keycode": 109,
-    "bind_char": "F10",
+    "bind_char": "`",
     "is_listening_for_bind": False,
-    "running": True
+    "running": True,
+    "active_app_name": "",  
+    "active_app_path": ""   
 }
 
 # Mac Hardware Keycodes for UI Mapping
@@ -53,30 +55,30 @@ def autoclicker_loop():
     was_held = False
     
     while app_state["running"]:
-        is_physically_held = Quartz.CGEventSourceButtonState(
-            Quartz.kCGEventSourceStateHIDSystemState, Quartz.kCGMouseButtonLeft
-        )
-        
-        is_sustained_hold = False
-        if is_physically_held:
-            if not was_held:
-                hold_start_time = time.time()
-                was_held = True
-            elif (time.time() - hold_start_time) > 0.15:
-                is_sustained_hold = True
-        else:
-            was_held = False
-            hold_start_time = 0
+        with objc.autorelease_pool():
+            # 1. Read the TRUE physical hardware state
+            is_physically_held = Quartz.CGEventSourceButtonState(
+                Quartz.kCGEventSourceStateHIDSystemState, Quartz.kCGMouseButtonLeft
+            )
             
-        if not is_sustained_hold or app_state["paused"]:
-            time.sleep(0.01)
-            continue
-            
-        try:
-            active_app = NSWorkspace.sharedWorkspace().frontmostApplication()
-            active_name = active_app.localizedName() if active_app else ""
-            active_path = active_app.executableURL().path() if active_app.executableURL() else ""
+            is_sustained_hold = False
+            if is_physically_held:
+                if not was_held:
+                    hold_start_time = time.time()
+                    was_held = True
+                elif (time.time() - hold_start_time) > 0.15:
+                    is_sustained_hold = True
+            else:
+                was_held = False
+                hold_start_time = 0
+                
+            if not is_sustained_hold or app_state["paused"]:
+                time.sleep(0.01)
+                continue
+                
             target = app_state["target_app"]
+            active_name = app_state["active_app_name"]
+            active_path = app_state["active_app_path"]
             
             if not target:
                 time.sleep(0.01)
@@ -89,25 +91,32 @@ def autoclicker_loop():
             if not is_target:
                 time.sleep(0.01)
                 continue
-        except Exception:
-            time.sleep(0.01)
-            continue
+                
+            current_event = Quartz.CGEventCreate(None)
+            pos = Quartz.CGEventGetLocation(current_event)
             
-        current_event = Quartz.CGEventCreate(None)
-        pos = Quartz.CGEventGetLocation(current_event)
-        
-        mouse_down = Quartz.CGEventCreateMouseEvent(event_source, Quartz.kCGEventLeftMouseDown, pos, Quartz.kCGMouseButtonLeft)
-        mouse_up = Quartz.CGEventCreateMouseEvent(event_source, Quartz.kCGEventLeftMouseUp, pos, Quartz.kCGMouseButtonLeft)
-        
-        Quartz.CGEventPost(Quartz.kCGSessionEventTap, mouse_down)
-        Quartz.CGEventPost(Quartz.kCGSessionEventTap, mouse_up)
-        
-        base_delay = 1.0 / app_state["cps"]
-        jitter_pct = app_state["jitter"] / 100.0
-        min_delay = base_delay * (1.0 - jitter_pct)
-        max_delay = base_delay * (1.0 + jitter_pct)
-        
-        time.sleep(random.uniform(min_delay, max_delay))
+            mouse_down = Quartz.CGEventCreateMouseEvent(event_source, Quartz.kCGEventLeftMouseDown, pos, Quartz.kCGMouseButtonLeft)
+            mouse_up = Quartz.CGEventCreateMouseEvent(event_source, Quartz.kCGEventLeftMouseUp, pos, Quartz.kCGMouseButtonLeft)
+            
+            # THE FIX: Inject at the Software Session level (kCGSessionEventTap) so the synthetic "mouse up" 
+            # does not accidentally trigger the HID hardware scanner above.
+            Quartz.CGEventPost(Quartz.kCGSessionEventTap, mouse_down)
+            
+            # Hold the click for 10ms to prevent Minecraft Java engine lag
+            time.sleep(0.01)
+            
+            Quartz.CGEventPost(Quartz.kCGSessionEventTap, mouse_up)
+            
+            base_delay = 1.0 / app_state["cps"]
+            jitter_pct = app_state["jitter"] / 100.0
+            
+            min_delay = (base_delay * (1.0 - jitter_pct)) - 0.01
+            max_delay = (base_delay * (1.0 + jitter_pct)) - 0.01
+            
+            min_delay = max(0.001, min_delay)
+            max_delay = max(0.001, max_delay)
+            
+            time.sleep(random.uniform(min_delay, max_delay))
 
 # ==========================================
 # Native AppKit GUI & Delegate
@@ -128,8 +137,6 @@ class AppDelegate(NSObject):
         except Exception:
             trusted = True
         
-        # --- WINDOW SETUP ---
-        # Increased window height slightly to 540 to make room for credits
         self.window = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
             NSMakeRect(0, 0, 420, 540),
             NSTitledWindowMask | NSClosableWindowMask | NSMiniaturizableWindowMask,
@@ -142,7 +149,6 @@ class AppDelegate(NSObject):
         
         view = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, 420, 540))
         
-        # --- CPS SLIDER ---
         self.cpsLabel = create_label(NSMakeRect(20, 490, 380, 24), "Target CPS: 15.0")
         view.addSubview_(self.cpsLabel)
         
@@ -154,7 +160,6 @@ class AppDelegate(NSObject):
         self.cpsSlider.setAction_(objc.selector(self.sliderChanged_, signature=b'v@:@'))
         view.addSubview_(self.cpsSlider)
         
-        # --- JITTER SLIDER ---
         self.jitterLabel = create_label(NSMakeRect(20, 410, 380, 24), "Randomness / Fluctuation: 10%")
         view.addSubview_(self.jitterLabel)
         
@@ -166,7 +171,6 @@ class AppDelegate(NSObject):
         self.jitterSlider.setAction_(objc.selector(self.jitterChanged_, signature=b'v@:@'))
         view.addSubview_(self.jitterSlider)
         
-        # --- APP TARGETING ---
         self.appLabel = create_label(NSMakeRect(20, 330, 380, 24), "Target Application (Autoclick only if focused):")
         view.addSubview_(self.appLabel)
         
@@ -180,7 +184,6 @@ class AppDelegate(NSObject):
         self.appDropdown.setAction_(objc.selector(self.appSelected_, signature=b'v@:@'))
         view.addSubview_(self.appDropdown)
         
-        # --- KEYBIND BUTTON ---
         self.bindButton = NSButton.alloc().initWithFrame_(NSMakeRect(20, 200, 380, 32))
         self.bindButton.setTitle_(f"Pause/Resume Toggle Bind: {app_state['bind_char']}")
         self.bindButton.setBezelStyle_(NSRoundedBezelStyle)
@@ -188,23 +191,20 @@ class AppDelegate(NSObject):
         self.bindButton.setAction_(objc.selector(self.startBinding_, signature=b'v@:@'))
         view.addSubview_(self.bindButton)
         
-        # --- STATUS LABEL ---
         self.statusLabel = create_label(NSMakeRect(20, 40, 380, 140), "Initializing...")
         self.statusLabel.setFont_(NSFont.monospacedSystemFontOfSize_weight_(13, NSFontWeightRegular))
         self.statusLabel.cell().setWraps_(True)
         view.addSubview_(self.statusLabel)
         
-        # --- CREDITS FOOTER ---
         self.madeLabel = create_label(NSMakeRect(120, 10, 60, 20), "made by")
         self.madeLabel.setAlignment_(NSRightTextAlignment)
         view.addSubview_(self.madeLabel)
         
-        # Clickable GitHub Button configured to look like a hyperlink
         self.cgmButton = NSButton.alloc().initWithFrame_(NSMakeRect(185, 10, 40, 20))
         self.cgmButton.setBordered_(False)
         attrs = {
             NSForegroundColorAttributeName: NSColor.blueColor(),
-            NSUnderlineStyleAttributeName: 1 # NSUnderlineStyleSingle
+            NSUnderlineStyleAttributeName: 1 
         }
         attr_str = NSAttributedString.alloc().initWithString_attributes_("CGM", attrs)
         self.cgmButton.setAttributedTitle_(attr_str)
@@ -235,10 +235,8 @@ class AppDelegate(NSObject):
             
             threading.Thread(target=autoclicker_loop, daemon=True).start()
 
-    # --- UI CALLBACKS ---
     @objc.IBAction
     def openGithub_(self, sender):
-        """Opens the specified GitHub URL in the default browser."""
         url = NSURL.URLWithString_("https://github.com/Nateeeeee")
         NSWorkspace.sharedWorkspace().openURL_(url)
 
@@ -318,6 +316,10 @@ class AppDelegate(NSObject):
     def updateUI_(self, timer):
         active_app = NSWorkspace.sharedWorkspace().frontmostApplication()
         active_name = active_app.localizedName() if active_app else "None"
+        active_path = active_app.executableURL().path() if active_app and active_app.executableURL() else ""
+        
+        app_state["active_app_name"] = active_name
+        app_state["active_app_path"] = active_path
         
         is_held = Quartz.CGEventSourceButtonState(Quartz.kCGEventSourceStateHIDSystemState, Quartz.kCGMouseButtonLeft)
         
